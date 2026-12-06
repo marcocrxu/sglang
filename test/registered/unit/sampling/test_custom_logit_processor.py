@@ -179,6 +179,57 @@ class TestDisallowedTokensLogitsProcessor(CustomTestCase):
         with self.assertRaises(AssertionError):
             self.processor(logits, params)
 
+    def test_invalid_or_out_of_vocab_token_ids_raise_value_error(self):
+        """Out-of-vocab, negative, non-int, or missing token_ids must raise ValueError
+        rather than mis-banning via wraparound or poisoning CUDA."""
+        for valid_ids in ([], [0, 9]):
+            with self.subTest(valid_ids=valid_ids):
+                logits = torch.zeros(1, 10)
+                params = [{"token_ids": valid_ids}]
+                result = self.processor(logits, params)
+                self.assertIs(self.processor._validated_token_ids, valid_ids)
+                for col in range(10):
+                    if col in valid_ids:
+                        self.assertTrue(torch.isneginf(result[0, col]))
+                    else:
+                        self.assertEqual(result[0, col].item(), 0.0)
+                # Subsequent decode step with the same list reference hits the cached fast path.
+                result2 = self.processor(torch.zeros(1, 10), params)
+                self.assertTrue(torch.equal(result, result2))
+
+        invalid_param_lists = (
+            None,
+            [],
+            [None],
+            [{}],
+            [{"token_ids": "123"}],
+            [{"token_ids": [-1]}],
+            [{"token_ids": [-10]}],
+            [{"token_ids": [10]}],
+            [{"token_ids": [2000]}],
+            [{"token_ids": [True]}],
+            [{"token_ids": [False]}],
+            [{"token_ids": ["1"]}],
+            [{"token_ids": [None]}],
+        )
+        for param_list in invalid_param_lists:
+            with self.subTest(param_list=param_list):
+                logits = torch.zeros(1, 10)
+                with self.assertRaises(ValueError):
+                    self.processor(logits, param_list)
+                self.assertTrue(torch.all(logits == 0.0))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_cuda_out_of_vocab_raises_without_poisoning_context(self):
+        """Out-of-bounds token_ids on CUDA must fail on host before launching an invalid index kernel."""
+        for bad_ids in ([-1], [10], [2000]):
+            with self.subTest(bad_ids=bad_ids):
+                logits = torch.zeros(1, 10, device="cuda")
+                with self.assertRaises(ValueError):
+                    self.processor(logits, [{"token_ids": bad_ids}])
+                torch.cuda.synchronize()
+                self.assertEqual(float(logits.sum().cpu().item()), 0.0)
+
 
 # ThinkingBudgetLogitProcessor (using Qwen3 variant)
 class TestThinkingBudgetLogitProcessor(CustomTestCase):
@@ -364,6 +415,16 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         # Budget exceeded, last token (100) is not newline → force newline
         self.assertEqual(result[0, NL].item(), 0.0)
         self.assertTrue(torch.isinf(result[0, 0]) and result[0, 0] < 0)
+
+    def test_out_of_vocab_thinking_token_ids_raise_value_error(self):
+        """Thinking token IDs exceeding the model vocabulary must raise ValueError."""
+        req = _make_req(origin_input_ids=[self.START], output_ids=[100] * 5)
+        with self.assertRaises(ValueError):
+            self.processor.validate_params({"thinking_budget": 5}, vocab_size=1000)
+        with self.assertRaises(ValueError):
+            self.processor(
+                torch.zeros(1, 1000), [{"thinking_budget": 5, "__req__": req}]
+            )
 
 
 # DeepseekOCRNoRepeatNGramLogitProcessor

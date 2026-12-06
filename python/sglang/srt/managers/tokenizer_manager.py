@@ -1975,7 +1975,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError("token_ids_logprob must be a flat list of integers.")
         vocab_size = self.model_config.token_id_vocab_size
         for token_id in token_ids_logprob:
-            if not isinstance(token_id, int):
+            if type(token_id) is not int:
                 raise ValueError("token_ids_logprob must be a flat list of integers.")
             if token_id < 0 or token_id >= vocab_size:
                 raise ValueError(
@@ -2093,7 +2093,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs["custom_params"] = custom_params
         sampling_params = self.sampling_params_class(**sampling_kwargs)
         sampling_params.normalize(self.tokenizer)
-        sampling_params.verify(self.model_config.token_id_vocab_size)
+        custom_logit_processor = (
+            obj.custom_logit_processor
+            if isinstance(obj, GenerateReqInput)
+            and obj.custom_logit_processor
+            and (
+                get_exec().features.enable_custom_logit_processor
+                or obj.custom_logit_processor == UOCR_PAGE_GUARD_PROCESSOR
+            )
+            else None
+        )
+        sampling_params.verify(
+            self.model_config.token_id_vocab_size,
+            custom_logit_processor=custom_logit_processor,
+        )
         _validate_watermark_request(sampling_params)
 
         # Build return object

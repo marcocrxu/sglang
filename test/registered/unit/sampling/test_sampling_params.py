@@ -17,6 +17,10 @@ import msgspec
 
 from sglang.srt.entrypoints.openai.protocol import OPENAI_MAX_N
 from sglang.srt.environ import envs
+from sglang.srt.sampling.custom_logit_processor import (
+    DisallowedTokensLogitsProcessor,
+    Qwen3ThinkingBudgetLogitProcessor,
+)
 from sglang.srt.sampling.sampling_params import (
     LOGIT_BIAS_ABS_MAX,
     MAX_LEN,
@@ -192,6 +196,37 @@ class TestSamplingParamsVerify(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "custom_params must be an object"),
             ):
                 self._make(custom_params=value).verify(self.VOCAB_SIZE)
+
+    def test_verify_validates_custom_logit_processor_params(self):
+        """verify() must reject malformed custom_logit_processor payloads and
+        out-of-vocabulary processor token IDs before scheduling."""
+        disallowed = DisallowedTokensLogitsProcessor.to_str()
+        for valid_ids in ([], [0, self.VOCAB_SIZE - 1]):
+            with self.subTest(valid_ids=valid_ids):
+                self._make(custom_params={"token_ids": valid_ids}).verify(
+                    self.VOCAB_SIZE, custom_logit_processor=disallowed
+                )
+
+        invalid_cases = (
+            (disallowed, None),
+            (disallowed, {}),
+            (disallowed, {"token_ids": "bad"}),
+            (disallowed, {"token_ids": [-1]}),
+            (disallowed, {"token_ids": [self.VOCAB_SIZE]}),
+            (disallowed, {"token_ids": [True]}),
+            (disallowed, {"token_ids": ["1"]}),
+            ("invalid processor", {"token_ids": [1]}),
+            ('{"callable": "00"}', {"token_ids": [1]}),
+            (Qwen3ThinkingBudgetLogitProcessor.to_str(), {"thinking_budget": 8}),
+        )
+        for processor, custom_params in invalid_cases:
+            with (
+                self.subTest(processor=processor, custom_params=custom_params),
+                self.assertRaises(ValueError),
+            ):
+                self._make(custom_params=custom_params).verify(
+                    self.VOCAB_SIZE, custom_logit_processor=processor
+                )
 
     def test_negative_temperature_raises(self):
         """Test that verify() rejects negative temperature (must be >= 0)."""

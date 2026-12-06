@@ -243,6 +243,94 @@ class TestSamplingMaskValidation(CustomTestCase):
                 None, return_sampling_mask=False, return_flat_raw_sampling_mask=True
             )
 
+    def test_token_ids_logprob_must_be_in_vocab_integers(self):
+        """token_ids_logprob must reject booleans, negative IDs, and IDs >= token_id_vocab_size."""
+        self.manager.model_config.vocab_size = 64
+        self.manager.model_config.token_id_vocab_size = 32
+        for token_ids_logprob, accepted in (
+            (None, True),
+            ([], True),
+            ([0, 31], True),
+            ([-1], False),
+            ([32], False),
+            ([64], False),
+            ([True], False),
+            ([False], False),
+            (["1"], False),
+            (5, False),
+        ):
+            with self.subTest(token_ids_logprob=token_ids_logprob):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params={},
+                    return_logprob=True,
+                    token_ids_logprob=token_ids_logprob,
+                )
+                if accepted:
+                    self.manager._validate_one_request(req, req.input_ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "token_ids_logprob"):
+                        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_create_tokenized_object_validates_custom_logit_processor_vocab_bounds(
+        self,
+    ):
+        """Tokenizer admission must reject out-of-vocab or malformed custom_logit_processor
+        inputs against token_id_vocab_size while preserving custom DisallowedTokens subclasses."""
+
+        class BoundMask(DisallowedTokensLogitsProcessor):
+            def __call__(self, logits, custom_param_list=None):
+                logits[..., [2]] = -float("inf")
+                return logits
+
+        self.manager.model_config.vocab_size = 64
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.preferred_sampling_params = None
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+
+        def admit(processor, custom_params):
+            req = GenerateReqInput(
+                input_ids=[1, 2, 3],
+                sampling_params=(
+                    {} if custom_params is None else {"custom_params": custom_params}
+                ),
+                custom_logit_processor=processor,
+                return_sampling_mask=False,
+            )
+            req.normalize_batch_and_arguments()
+            self.manager.rid_to_state = {
+                req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+            }
+            self.manager._validate_one_request(req, req.input_ids)
+            return self.manager._create_tokenized_object(req, "", req.input_ids)
+
+        disallowed = DisallowedTokensLogitsProcessor.to_str()
+        for processor, custom_params in (
+            (disallowed, {"token_ids": []}),
+            (disallowed, {"token_ids": [0, 31]}),
+            (BoundMask.to_str(), None),
+        ):
+            with self.subTest(processor=processor, custom_params=custom_params):
+                admit(processor, custom_params)
+
+        for processor, custom_params in (
+            (disallowed, None),
+            (disallowed, {}),
+            (disallowed, {"token_ids": [-1]}),
+            (disallowed, {"token_ids": [32]}),
+            (disallowed, {"token_ids": [64]}),
+            (disallowed, {"token_ids": [True]}),
+            ("invalid processor", {"token_ids": [1]}),
+            ('{"callable": "00"}', {"token_ids": [1]}),
+        ):
+            with (
+                self.subTest(processor=processor, custom_params=custom_params),
+                self.assertRaises(ValueError),
+            ):
+                admit(processor, custom_params)
+
 
 if __name__ == "__main__":
     unittest.main()

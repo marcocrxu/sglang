@@ -281,7 +281,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         if self.top_k == -1:
             self.top_k = TOP_K_ALL  # whole vocabulary
 
-    def verify(self, vocab_size):
+    def verify(self, vocab_size, *, custom_logit_processor: Optional[str] = None):
         validate_n(self.n)
         if self.beam_width is not None and self.beam_width < 1:
             raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
@@ -356,6 +356,16 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     f"{self.sampling_seed}."
                 )
         validate_custom_params(self.custom_params)
+        if custom_logit_processor is not None:
+            from sglang.srt.sampling.custom_logit_processor import (
+                validate_custom_logit_processor,
+            )
+
+            validate_custom_logit_processor(
+                custom_logit_processor,
+                self.custom_params,
+                vocab_size=vocab_size,
+            )
 
         get_request_reasoning_end_token_ids(
             self.custom_params,

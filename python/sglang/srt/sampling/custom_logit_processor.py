@@ -81,20 +81,112 @@ class CustomLogitProcessor(ABC):
         """Deserialize a callable function from a JSON string."""
         return _cache_from_str(json_str)()
 
+    def validate_params(
+        self,
+        custom_params: Optional[Dict[str, Any]],
+        *,
+        vocab_size: int,
+    ) -> None:
+        return None
+
+
+def _validate_disallowed_token_ids(
+    custom_params: Optional[Dict[str, Any]],
+    *,
+    vocab_size: int,
+) -> List[int]:
+    if not isinstance(custom_params, dict) or "token_ids" not in custom_params:
+        raise ValueError(
+            "DisallowedTokensLogitsProcessor requires 'token_ids' in custom_params."
+        )
+    token_ids = custom_params["token_ids"]
+    if not isinstance(token_ids, list):
+        raise ValueError(
+            "DisallowedTokensLogitsProcessor 'token_ids' must be a list of integers."
+        )
+    for token_id in token_ids:
+        if type(token_id) is not int or not 0 <= token_id < vocab_size:
+            raise ValueError(
+                "DisallowedTokensLogitsProcessor token_ids must be integers in "
+                f"[0, {vocab_size}), got {token_id!r}."
+            )
+    return token_ids
+
+
+def validate_custom_logit_processor(
+    serialized_processor: Optional[str],
+    custom_params: Optional[Dict[str, Any]],
+    *,
+    vocab_size: int,
+) -> None:
+    if not serialized_processor:
+        return
+    try:
+        processor = CustomLogitProcessor.from_str(serialized_processor)
+    except Exception as exc:
+        raise ValueError(f"Invalid custom_logit_processor: {exc}") from None
+    if not isinstance(processor, CustomLogitProcessor):
+        raise ValueError(
+            "custom_logit_processor must deserialize to a CustomLogitProcessor "
+            f"instance, got {type(processor).__name__}."
+        )
+    processor.validate_params(custom_params, vocab_size=vocab_size)
+
 
 class DisallowedTokensLogitsProcessor(CustomLogitProcessor):
     supports_uncommitted_output_ids = True
+    _validated_token_ids: Optional[List[int]] = None
+    _validated_vocab_size: int = -1
+
+    def validate_params(
+        self,
+        custom_params: Optional[Dict[str, Any]],
+        *,
+        vocab_size: int,
+    ) -> None:
+        if type(self) is DisallowedTokensLogitsProcessor:
+            _validate_disallowed_token_ids(custom_params, vocab_size=vocab_size)
+            return
+        if custom_params is None:
+            return
+        if not isinstance(custom_params, dict):
+            raise ValueError(
+                "DisallowedTokensLogitsProcessor custom_params must be a dict."
+            )
+        if "token_ids" in custom_params:
+            _validate_disallowed_token_ids(custom_params, vocab_size=vocab_size)
 
     def __call__(
         self,
         logits: torch.Tensor,
         custom_param_list: Optional[List[Dict[str, Any]]] = None,
     ) -> torch.Tensor:
-        disallowed_token_ids = custom_param_list[0]["token_ids"]
-        assert all(disallowed_token_ids == c["token_ids"] for c in custom_param_list), (
-            f"{custom_param_list=}"
+        if not custom_param_list:
+            raise ValueError(
+                "DisallowedTokensLogitsProcessor requires a non-empty custom_param_list."
+            )
+        vocab_size = logits.shape[-1]
+        first_params = custom_param_list[0]
+        disallowed_token_ids = (
+            first_params.get("token_ids") if isinstance(first_params, dict) else None
         )
-        logits[..., disallowed_token_ids] = -float("inf")
+        # Reuse the validated list reference across decode steps to avoid O(K) re-scans.
+        if not (
+            disallowed_token_ids is not None
+            and disallowed_token_ids is self._validated_token_ids
+            and vocab_size == self._validated_vocab_size
+        ):
+            disallowed_token_ids = _validate_disallowed_token_ids(
+                first_params, vocab_size=vocab_size
+            )
+            self._validated_token_ids = disallowed_token_ids
+            self._validated_vocab_size = vocab_size
+        assert all(
+            isinstance(c, dict) and disallowed_token_ids == c.get("token_ids")
+            for c in custom_param_list
+        ), f"{custom_param_list=}"
+        if disallowed_token_ids:
+            logits[..., disallowed_token_ids] = -float("inf")
         return logits
 
 
@@ -127,10 +219,41 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
     NEW_LINE_TOKEN_ID: int
 
     supports_uncommitted_output_ids = True
+    _validated_vocab_size: int = -1
+
+    def _validate_thinking_token_ids(self, *, vocab_size: int) -> None:
+        try:
+            token_ids = (
+                ("THINKING_START_TOKEN_ID", self.THINKING_START_TOKEN_ID),
+                ("THINKING_END_TOKEN_ID", self.THINKING_END_TOKEN_ID),
+                ("NEW_LINE_TOKEN_ID", self.NEW_LINE_TOKEN_ID),
+            )
+        except AttributeError as exc:
+            raise ValueError(
+                f"{type(self).__name__} is missing required token ID attribute: {exc}"
+            ) from None
+        for name, token_id in token_ids:
+            if type(token_id) is not int or not 0 <= token_id < vocab_size:
+                raise ValueError(
+                    f"{type(self).__name__}.{name} must be an integer in "
+                    f"[0, {vocab_size}), got {token_id!r}."
+                )
+
+    def validate_params(
+        self,
+        custom_params: Optional[Dict[str, Any]],
+        *,
+        vocab_size: int,
+    ) -> None:
+        self._validate_thinking_token_ids(vocab_size=vocab_size)
 
     def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
         if custom_param_list is None or not custom_param_list:
             return logits
+        vocab_size = logits.shape[-1]
+        if vocab_size != self._validated_vocab_size:
+            self._validate_thinking_token_ids(vocab_size=vocab_size)
+            self._validated_vocab_size = vocab_size
         for i, param_dict in enumerate(custom_param_list):
             if param_dict is None:
                 continue
